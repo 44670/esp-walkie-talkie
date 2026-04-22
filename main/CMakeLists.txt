@@ -1,0 +1,21 @@
+idf_component_register(
+    SRCS
+        "app_main.cpp"
+        "audio_pipeline.cpp"
+        "cardputer_adv_board.cpp"
+        "walkie_radio.cpp"
+    INCLUDE_DIRS
+        "."
+    REQUIRES
+        walkie_common
+        esp_event
+        esp_driver_gpio
+        esp_driver_i2c
+        esp_driver_i2s
+        esp_driver_spi
+        esp_lcd
+        esp_netif
+        esp_timer
+        esp_wifi
+        nvs_flash
+)

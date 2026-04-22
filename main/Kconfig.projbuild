@@ -1,0 +1,11 @@
+menu "ESP Walkie"
+
+config WALKIE_LOOPBACK_TEST
+    bool "Enable local ADPCM loopback test"
+    default n
+    help
+        Hold Ctrl to record about 3 seconds of ADPCM audio into RAM and
+        play it back from the speaker when Ctrl is released. Radio init
+        and raw Wi-Fi transmission are skipped in this mode.
+
+endmenu

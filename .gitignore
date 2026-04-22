@@ -1,0 +1,6 @@
+refs
+build
+build-v6.0-esp32s3
+sdkconfig
+sdkconfig.old
+tests/build
