@@ -22,7 +22,7 @@ Board selection is compile-time configurable through Kconfig:
 - `CONFIG_WALKIE_BOARD_CARDPUTER_ADV`
 - `CONFIG_WALKIE_BOARD_CORES3SE`
 
-The current checked-in `sdkconfig` is set to `M5Stack CoreS3 SE`.
+The Kconfig default is `Cardputer ADV`. Select `M5Stack CoreS3 SE` explicitly when needed.
 
 ## Project Layout
 
@@ -73,6 +73,8 @@ cd ~/work/CardPuterADV/esp-walkie-talkie
 idf.py -B build build
 ```
 
+This uses the default board selection, which is `Cardputer ADV`.
+
 If you want to switch board target interactively:
 
 ```bash
@@ -80,6 +82,8 @@ cd ~/work/CardPuterADV/esp-walkie-talkie
 idf.py -B build menuconfig
 idf.py -B build build
 ```
+
+Use `menuconfig` to switch to `M5Stack CoreS3 SE`.
 
 ## Flash
 
