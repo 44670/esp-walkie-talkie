@@ -1,5 +1,6 @@
 #include "audio_pipeline.hpp"
 
+#include <cinttypes>
 #include <cstring>
 #include <limits>
 
@@ -20,8 +21,11 @@ constexpr std::uint8_t kEs8311Addr = 0x18;
 constexpr int kI2sPort = I2S_NUM_1;
 constexpr std::uint32_t kCodecI2cHz = 400000;
 constexpr std::size_t kDmaDescCount = 6;
-constexpr std::int32_t kCardputerAdvMicMagnification = 16;
+constexpr std::int32_t kCardputerAdvMicMagnification = 128;
 constexpr std::int32_t kCardputerAdvMicOverSampling = 1;
+constexpr std::int32_t kCardputerAdvMicNoiseFilter = 2;
+constexpr std::int32_t kCardputerAdvSpeakerGain = 2;
+constexpr std::uint8_t kMicStartupDiscardFrames = 4;
 
 struct CodecReg {
     std::uint8_t reg;
@@ -95,24 +99,53 @@ i2s_std_slot_config_t make_slot_cfg(i2s_std_slot_mask_t slot_mask) {
     return cfg;
 }
 
-std::uint16_t measure_pcm_peak(const std::int16_t* samples, std::size_t sample_count) {
+struct PcmFrameStats {
+    std::uint16_t peak = 0;
+    std::uint32_t clipped_samples = 0;
+    std::uint64_t abs_sum = 0;
+};
+
+PcmFrameStats analyze_pcm_frame(const std::int16_t* samples, std::size_t sample_count) {
+    PcmFrameStats stats{};
     if (samples == nullptr || sample_count == 0) {
-        return 0;
+        return stats;
     }
 
-    int peak = 0;
     for (std::size_t i = 0; i < sample_count; ++i) {
         const int sample = samples[i];
-        const int magnitude =
-            (sample >= 0) ? sample : ((sample == std::numeric_limits<std::int16_t>::min()) ? 32767 : -sample);
-        if (magnitude > peak) {
-            peak = magnitude;
+        const std::uint16_t magnitude =
+            (sample >= 0) ? static_cast<std::uint16_t>(sample)
+                          : static_cast<std::uint16_t>(
+                                (sample == std::numeric_limits<std::int16_t>::min()) ? 32767 : -sample);
+        if (magnitude > stats.peak) {
+            stats.peak = magnitude;
         }
+        if (magnitude >= 32767U) {
+            ++stats.clipped_samples;
+        }
+        stats.abs_sum += magnitude;
     }
-    return static_cast<std::uint16_t>(peak);
+
+    return stats;
 }
 
-void apply_cardputer_adv_mic_frontend(std::int16_t* samples, std::size_t sample_count, std::int32_t& dc_offset) {
+std::uint32_t peak_percent(std::uint16_t peak) {
+    return (static_cast<std::uint32_t>(peak) * 100U + 163U) / 32767U;
+}
+
+std::uint32_t level_percent(std::uint64_t abs_sum, std::uint32_t samples) {
+    if (samples == 0) {
+        return 0;
+    }
+    const std::uint64_t avg_abs = abs_sum / samples;
+    return static_cast<std::uint32_t>((avg_abs * 100U + 163U) / 32767U);
+}
+
+void apply_cardputer_adv_mic_frontend(
+    std::int16_t* samples,
+    std::size_t sample_count,
+    std::int32_t& dc_offset,
+    std::array<std::int32_t, 2>& prev_values) {
     if (samples == nullptr || sample_count == 0) {
         return;
     }
@@ -126,13 +159,32 @@ void apply_cardputer_adv_mic_frontend(std::int16_t* samples, std::size_t sample_
         dc_offset -= (value_tmp + dc_offset + 16) >> 5;
         const std::int32_t offset = (dc_offset + 8) >> 4;
 
-        sv0 = (sv0 + offset) * kMicGain;
-        sv1 = (sv1 + offset) * kMicGain;
+        sv0 += offset;
+        sv1 += offset;
+        if (kCardputerAdvMicNoiseFilter != 0) {
+            sv0 = (sv0 * (256 - kCardputerAdvMicNoiseFilter) + prev_values[0] * kCardputerAdvMicNoiseFilter + 128) >> 8;
+            sv1 = (sv1 * (256 - kCardputerAdvMicNoiseFilter) + prev_values[1] * kCardputerAdvMicNoiseFilter + 128) >> 8;
+            prev_values[0] = sv0;
+            prev_values[1] = sv1;
+        }
+
+        sv0 *= kMicGain;
+        sv1 *= kMicGain;
 
         samples[i] = walkie::adpcm::clamp_predictor(sv0);
         if (i + 1 < sample_count) {
             samples[i + 1] = walkie::adpcm::clamp_predictor(sv1);
         }
+    }
+}
+
+void apply_cardputer_adv_speaker_gain(std::int16_t* samples, std::size_t sample_count) {
+    if (samples == nullptr || sample_count == 0 || kCardputerAdvSpeakerGain == 1) {
+        return;
+    }
+
+    for (std::size_t i = 0; i < sample_count; ++i) {
+        samples[i] = walkie::adpcm::clamp_predictor(static_cast<std::int32_t>(samples[i]) * kCardputerAdvSpeakerGain);
     }
 }
 
@@ -152,8 +204,11 @@ bool WalkieAudioPipeline::begin(WalkieRadio* radio, i2c_master_bus_handle_t i2c_
     last_rssi_ = 0;
     record_level_ = 0;
     mic_dc_offset_ = 0;
+    mic_prev_values_ = {};
+    mic_warmup_frames_ = 0;
     playback_write_index_ = 0;
     transmitting_ = false;
+    tx_session_stats_ = {};
 #if CONFIG_WALKIE_LOOPBACK_TEST
     reset_loopback_capture();
     loopback_play_index_ = 0;
@@ -184,11 +239,15 @@ void WalkieAudioPipeline::set_push_to_talk(bool enabled) {
         loopback_play_remaining_ = 0;
 #endif
         mic_dc_offset_ = 0;
+        mic_prev_values_ = {};
+        mic_warmup_frames_ = kMicStartupDiscardFrames;
+        reset_tx_session_stats();
         enter_tx_mode();
     } else {
         if (!enter_rx_mode()) {
             return;
         }
+        log_tx_session_stats();
 #if CONFIG_WALKIE_LOOPBACK_TEST
         loopback_play_index_ = (loopback_frame_count_ == kLoopbackMaxFrames) ? loopback_write_index_ : 0;
         loopback_play_remaining_ = loopback_frame_count_;
@@ -250,16 +309,37 @@ void WalkieAudioPipeline::service_tx() {
         return;
     }
 
-    if (!read_exact(s_tx_pcm_.data(), s_tx_pcm_.size() * sizeof(s_tx_pcm_[0]), pdMS_TO_TICKS(30))) {
+    if (!read_exact(s_tx_pcm_.data(), s_tx_pcm_.size() * sizeof(s_tx_pcm_[0]), 30)) {
+        ++tx_session_stats_.read_timeouts;
+        return;
+    }
+
+    const auto raw_stats = analyze_pcm_frame(s_tx_pcm_.data(), s_tx_pcm_.size());
+    apply_cardputer_adv_mic_frontend(s_tx_pcm_.data(), s_tx_pcm_.size(), mic_dc_offset_, mic_prev_values_);
+    const auto processed_stats = analyze_pcm_frame(s_tx_pcm_.data(), s_tx_pcm_.size());
+    record_level_ = processed_stats.peak;
+
+    if (mic_warmup_frames_ != 0) {
+        --mic_warmup_frames_;
         record_level_ = 0;
         return;
     }
 
-    apply_cardputer_adv_mic_frontend(s_tx_pcm_.data(), s_tx_pcm_.size(), mic_dc_offset_);
-    record_level_ = measure_pcm_peak(s_tx_pcm_.data(), s_tx_pcm_.size());
+    tx_session_stats_.samples += s_tx_pcm_.size();
+    tx_session_stats_.raw_abs_sum += raw_stats.abs_sum;
+    tx_session_stats_.processed_abs_sum += processed_stats.abs_sum;
+    tx_session_stats_.raw_clipped_samples += raw_stats.clipped_samples;
+    tx_session_stats_.processed_clipped_samples += processed_stats.clipped_samples;
+    if (raw_stats.peak > tx_session_stats_.raw_peak) {
+        tx_session_stats_.raw_peak = raw_stats.peak;
+    }
+    if (processed_stats.peak > tx_session_stats_.processed_peak) {
+        tx_session_stats_.processed_peak = processed_stats.peak;
+    }
 
     if (!walkie::adpcm::encode_block(s_tx_pcm_.data(), s_tx_pcm_.size(), s_tx_block_)) {
         ++stats_.tx_failures;
+        ++tx_session_stats_.encode_failures;
         return;
     }
 
@@ -275,11 +355,13 @@ void WalkieAudioPipeline::service_tx() {
     walkie::protocol::fill_voice_packet(packet, next_tx_sequence_++, s_tx_block_);
     if (!radio_->send_voice(packet)) {
         ++stats_.tx_failures;
+        ++tx_session_stats_.send_failures;
         return;
     }
 #endif
 
     ++stats_.tx_frames;
+    ++tx_session_stats_.frames;
 }
 
 void WalkieAudioPipeline::service_rx() {
@@ -297,7 +379,7 @@ void WalkieAudioPipeline::service_rx() {
     }
 
     WalkieRadio::RxPacket rx_packet{};
-    while (radio_->receive(rx_packet, 0)) {
+    while (radio_->receive(rx_packet, 2)) {
         ++stats_.rx_frames;
         last_rssi_ = rx_packet.rssi;
 
@@ -318,8 +400,9 @@ void WalkieAudioPipeline::service_rx() {
             ++stats_.rx_decode_errors;
             continue;
         }
+        apply_cardputer_adv_speaker_gain(playback.data(), playback.size());
 
-        if (!write_exact(playback.data(), playback.size() * sizeof(playback[0]), pdMS_TO_TICKS(30))) {
+        if (!write_exact(playback.data(), playback.size() * sizeof(playback[0]), 30)) {
             ++stats_.rx_audio_drops;
             continue;
         }
@@ -355,8 +438,9 @@ bool WalkieAudioPipeline::play_next_loopback_block() {
         --loopback_play_remaining_;
         return true;
     }
+    apply_cardputer_adv_speaker_gain(playback.data(), playback.size());
 
-    if (!write_exact(playback.data(), playback.size() * sizeof(playback[0]), pdMS_TO_TICKS(30))) {
+    if (!write_exact(playback.data(), playback.size() * sizeof(playback[0]), 30)) {
         ++stats_.rx_audio_drops;
         return true;
     }
@@ -488,7 +572,7 @@ void WalkieAudioPipeline::shutdown_speaker_i2s() {
     speaker_chan_ = nullptr;
 }
 
-bool WalkieAudioPipeline::read_exact(void* data, std::size_t size_bytes, TickType_t timeout_ticks) {
+bool WalkieAudioPipeline::read_exact(void* data, std::size_t size_bytes, std::uint32_t timeout_ms) {
     if (mic_chan_ == nullptr || data == nullptr || size_bytes == 0) {
         return false;
     }
@@ -497,7 +581,7 @@ bool WalkieAudioPipeline::read_exact(void* data, std::size_t size_bytes, TickTyp
     std::size_t total = 0;
     while (total < size_bytes) {
         std::size_t bytes_read = 0;
-        const esp_err_t err = i2s_channel_read(mic_chan_, dst + total, size_bytes - total, &bytes_read, timeout_ticks);
+        const esp_err_t err = i2s_channel_read(mic_chan_, dst + total, size_bytes - total, &bytes_read, timeout_ms);
         if (err != ESP_OK) {
             return false;
         }
@@ -506,7 +590,7 @@ bool WalkieAudioPipeline::read_exact(void* data, std::size_t size_bytes, TickTyp
     return true;
 }
 
-bool WalkieAudioPipeline::write_exact(const void* data, std::size_t size_bytes, TickType_t timeout_ticks) {
+bool WalkieAudioPipeline::write_exact(const void* data, std::size_t size_bytes, std::uint32_t timeout_ms) {
     if (speaker_chan_ == nullptr || data == nullptr || size_bytes == 0) {
         return false;
     }
@@ -516,11 +600,46 @@ bool WalkieAudioPipeline::write_exact(const void* data, std::size_t size_bytes, 
     while (total < size_bytes) {
         std::size_t bytes_written = 0;
         const esp_err_t err =
-            i2s_channel_write(speaker_chan_, src + total, size_bytes - total, &bytes_written, timeout_ticks);
+            i2s_channel_write(speaker_chan_, src + total, size_bytes - total, &bytes_written, timeout_ms);
         if (err != ESP_OK) {
             return false;
         }
         total += bytes_written;
     }
     return true;
+}
+
+void WalkieAudioPipeline::reset_tx_session_stats() {
+    tx_session_stats_ = {};
+}
+
+void WalkieAudioPipeline::log_tx_session_stats() const {
+    const auto& s = tx_session_stats_;
+    const std::uint32_t duration_ms = (s.samples * 1000U) / kSampleRateHz;
+    const std::uint64_t raw_avg_abs = (s.samples == 0) ? 0 : (s.raw_abs_sum / s.samples);
+    const std::uint64_t processed_avg_abs = (s.samples == 0) ? 0 : (s.processed_abs_sum / s.samples);
+
+    ESP_LOGI(
+        kTag,
+        "ptt mic frames=%" PRIu32 " samples=%" PRIu32 " dur=%" PRIu32
+        "ms raw_peak=%u(%u%%) raw_avg=%" PRIu64 "(%u%%) raw_clip=%" PRIu32
+        " proc_peak=%u(%u%%) proc_avg=%" PRIu64 "(%u%%) proc_clip=%" PRIu32
+        " timeouts=%" PRIu32 " enc_fail=%" PRIu32 " send_fail=%" PRIu32 " dc=%" PRId32,
+        s.frames,
+        s.samples,
+        duration_ms,
+        s.raw_peak,
+        peak_percent(s.raw_peak),
+        raw_avg_abs,
+        level_percent(s.raw_abs_sum, s.samples),
+        s.raw_clipped_samples,
+        s.processed_peak,
+        peak_percent(s.processed_peak),
+        processed_avg_abs,
+        level_percent(s.processed_abs_sum, s.samples),
+        s.processed_clipped_samples,
+        s.read_timeouts,
+        s.encode_failures,
+        s.send_failures,
+        mic_dc_offset_);
 }

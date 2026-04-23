@@ -48,6 +48,20 @@ public:
     }
 
 private:
+    struct TxSessionStats {
+        std::uint32_t frames = 0;
+        std::uint32_t samples = 0;
+        std::uint32_t read_timeouts = 0;
+        std::uint32_t encode_failures = 0;
+        std::uint32_t send_failures = 0;
+        std::uint32_t raw_clipped_samples = 0;
+        std::uint32_t processed_clipped_samples = 0;
+        std::uint16_t raw_peak = 0;
+        std::uint16_t processed_peak = 0;
+        std::uint64_t raw_abs_sum = 0;
+        std::uint64_t processed_abs_sum = 0;
+    };
+
     static constexpr std::size_t kPlaybackBufferCount = 6;
     inline static std::array<std::int16_t, walkie::adpcm::kSamplesPerFrame> s_tx_pcm_{};
     inline static walkie::adpcm::Block s_tx_block_{};
@@ -70,8 +84,10 @@ private:
     bool init_speaker_i2s();
     void shutdown_mic_i2s();
     void shutdown_speaker_i2s();
-    bool read_exact(void* data, std::size_t size_bytes, TickType_t timeout_ticks);
-    bool write_exact(const void* data, std::size_t size_bytes, TickType_t timeout_ticks);
+    bool read_exact(void* data, std::size_t size_bytes, std::uint32_t timeout_ms);
+    bool write_exact(const void* data, std::size_t size_bytes, std::uint32_t timeout_ms);
+    void reset_tx_session_stats();
+    void log_tx_session_stats() const;
 #if CONFIG_WALKIE_LOOPBACK_TEST
     void reset_loopback_capture();
     void store_loopback_block(const walkie::adpcm::Block& block);
@@ -87,6 +103,8 @@ private:
     std::int8_t last_rssi_ = 0;
     std::uint16_t record_level_ = 0;
     std::int32_t mic_dc_offset_ = 0;
+    std::array<std::int32_t, 2> mic_prev_values_{};
+    std::uint8_t mic_warmup_frames_ = 0;
     i2s_chan_handle_t mic_chan_ = nullptr;
     i2s_chan_handle_t speaker_chan_ = nullptr;
     std::size_t playback_write_index_ = 0;
@@ -97,4 +115,5 @@ private:
     std::size_t loopback_play_remaining_ = 0;
 #endif
     Stats stats_{};
+    TxSessionStats tx_session_stats_{};
 };
