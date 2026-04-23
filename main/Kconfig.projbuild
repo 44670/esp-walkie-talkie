@@ -1,5 +1,17 @@
 menu "ESP Walkie"
 
+choice WALKIE_BOARD
+    prompt "Target board"
+    default WALKIE_BOARD_CARDPUTER_ADV
+
+config WALKIE_BOARD_CARDPUTER_ADV
+    bool "Cardputer ADV"
+
+config WALKIE_BOARD_CORES3SE
+    bool "M5Stack CoreS3 SE"
+
+endchoice
+
 config WALKIE_LOOPBACK_TEST
     bool "Enable local ADPCM loopback test"
     default n

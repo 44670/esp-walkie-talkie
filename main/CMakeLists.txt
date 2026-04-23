@@ -1,8 +1,13 @@
 idf_component_register(
     SRCS
         "app_main.cpp"
+        "audio_backend.cpp"
         "audio_pipeline.cpp"
         "cardputer_adv_board.cpp"
+        "cardputer_adv_audio_backend.cpp"
+        "cores3se_audio_backend.cpp"
+        "cores3se_board.cpp"
+        "walkie_board.cpp"
         "walkie_radio.cpp"
     INCLUDE_DIRS
         "."

@@ -194,6 +194,10 @@ const std::uint8_t* glyph_for_char(char c) {
 
 }  // namespace
 
+const char* CardputerAdvBoard::name() const {
+    return "Cardputer ADV";
+}
+
 bool CardputerAdvBoard::begin() {
     gpio_config_t button_cfg{};
     button_cfg.pin_bit_mask = 1ULL << kPinButtonA;

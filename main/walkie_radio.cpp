@@ -15,6 +15,7 @@ constexpr const char* kTag = "walkie_radio";
 constexpr std::uint16_t kFrameControl = 0x0008;
 constexpr std::size_t kDot11HeaderSize = 24;
 constexpr std::size_t kFcsSize = 4;
+constexpr std::int8_t kMaxWifiTxPowerQuarterDbm = 84;
 
 bool is_broadcast_mac(const std::uint8_t* mac) {
     return mac[0] == 0xFF && mac[1] == 0xFF && mac[2] == 0xFF &&
@@ -118,6 +119,11 @@ bool WalkieRadio::begin(const Config& config) {
     if (!check_ok(esp_wifi_start(), "esp_wifi_start failed")) {
         return false;
     }
+    if (!check_ok(
+            esp_wifi_set_max_tx_power(kMaxWifiTxPowerQuarterDbm),
+            "esp_wifi_set_max_tx_power failed")) {
+        return false;
+    }
     if (!check_ok(esp_wifi_set_ps(WIFI_PS_NONE), "esp_wifi_set_ps failed")) {
         return false;
     }
@@ -142,10 +148,16 @@ bool WalkieRadio::begin(const Config& config) {
         return false;
     }
 
+    std::int8_t actual_tx_power = 0;
+    if (!check_ok(esp_wifi_get_max_tx_power(&actual_tx_power), "esp_wifi_get_max_tx_power failed")) {
+        return false;
+    }
+
     ESP_LOGI(
         kTag,
-        "started raw LR link on channel %u, local mac %02X:%02X:%02X:%02X:%02X:%02X",
+        "started raw LR250 link on channel %u, tx power %.1f dBm, local mac %02X:%02X:%02X:%02X:%02X:%02X",
         config_.channel,
+        static_cast<float>(actual_tx_power) * 0.25f,
         local_mac_[0], local_mac_[1], local_mac_[2],
         local_mac_[3], local_mac_[4], local_mac_[5]);
     return true;

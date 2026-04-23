@@ -1,40 +1,64 @@
 #pragma once
 
+#include "walkie_board.hpp"
+
 #include <array>
 #include <cstdint>
 
-#include <driver/i2c_master.h>
 #include <esp_lcd_types.h>
 
-class CardputerAdvBoard {
+class CardputerAdvBoard final : public WalkieBoard {
 public:
     static constexpr int kDisplayWidth = 240;
     static constexpr int kDisplayHeight = 135;
 
-    bool begin();
-    void update();
+    const char* name() const override;
+    bool begin() override;
+    void update() override;
 
     bool keyboard_ready() const {
         return keyboard_ready_;
     }
 
+    bool input_ready() const override {
+        return keyboard_ready_;
+    }
+
+    const char* input_name() const override {
+        return "keyboard";
+    }
+
     bool left_ctrl_down() const;
-    i2c_master_bus_handle_t i2c_bus() const {
+    bool ptt_down() const override {
+        return left_ctrl_down();
+    }
+
+    const char* ptt_label() const override {
+        return "CTRL";
+    }
+
+    int display_width() const override {
+        return kDisplayWidth;
+    }
+
+    int display_height() const override {
+        return kDisplayHeight;
+    }
+
+    i2c_master_bus_handle_t i2c_bus() const override {
         return i2c_bus_;
     }
 
     static constexpr std::uint16_t rgb565(std::uint8_t r, std::uint8_t g, std::uint8_t b) {
-        const std::uint16_t color =
-            static_cast<std::uint16_t>(((r & 0xF8u) << 8) | ((g & 0xFCu) << 3) | (b >> 3));
-        return static_cast<std::uint16_t>((color << 8) | (color >> 8));
+        return walkie_rgb565(r, g, b);
     }
 
-    void clear(std::uint16_t color);
-    void fill_rect(int x, int y, int width, int height, std::uint16_t color);
-    void draw_frame(int x, int y, int width, int height, int thickness, std::uint16_t color);
-    void draw_text(int x, int y, const char* text, int scale, std::uint16_t color);
-    bool flush();
-    void show_error(const char* line1, const char* line2 = nullptr);
+    void clear(std::uint16_t color) override;
+    void fill_rect(int x, int y, int width, int height, std::uint16_t color) override;
+    void draw_frame(int x, int y, int width, int height, int thickness, std::uint16_t color) override;
+    void draw_text(int x, int y, const char* text, int scale, std::uint16_t color) override;
+    bool flush() override;
+    void show_error(const char* line1, const char* line2 = nullptr) override;
 
 private:
     struct KeyEvent {

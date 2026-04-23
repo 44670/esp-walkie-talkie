@@ -70,29 +70,41 @@ std::vector<std::int16_t> generate_clipped_voice_like(std::size_t blocks) {
 
 std::vector<std::int16_t> roundtrip_packets(
     const std::vector<std::int16_t>& pcm,
-    const std::vector<std::size_t>& dropped_blocks = {}) {
+    const std::vector<std::size_t>& dropped_packets = {}) {
     require(
         pcm.size() % walkie::adpcm::kSamplesPerFrame == 0,
         "pcm length must be a whole number of adpcm blocks");
 
     const std::size_t block_count = pcm.size() / walkie::adpcm::kSamplesPerFrame;
-    std::vector<std::int16_t> decoded;
-    decoded.reserve((block_count - dropped_blocks.size()) * walkie::adpcm::kSamplesPerFrame);
-
+    std::vector<walkie::adpcm::Block> encoded_blocks(block_count);
     for (std::size_t block_index = 0; block_index < block_count; ++block_index) {
-        walkie::adpcm::Block block{};
         require(
             walkie::adpcm::encode_block(
                 pcm.data() + (block_index * walkie::adpcm::kSamplesPerFrame),
                 walkie::adpcm::kSamplesPerFrame,
-                block),
+                encoded_blocks[block_index]),
             "encode_block failed");
+    }
 
+    std::vector<std::int16_t> decoded;
+    decoded.reserve(block_count * walkie::adpcm::kSamplesPerFrame);
+
+    std::size_t packet_index = 0;
+    for (std::size_t block_index = 0; block_index < block_count;
+         block_index += walkie::protocol::kBlocksPerPacket, ++packet_index) {
+        const std::size_t packet_block_count =
+            std::min<std::size_t>(walkie::protocol::kBlocksPerPacket, block_count - block_index);
         walkie::protocol::VoicePacket packet{};
-        walkie::protocol::fill_voice_packet(packet, static_cast<std::uint32_t>(block_index), block);
+        require(
+            walkie::protocol::fill_voice_packet(
+                packet,
+                static_cast<std::uint32_t>(block_index),
+                encoded_blocks.data() + block_index,
+                packet_block_count),
+            "fill_voice_packet failed");
         const auto wire = walkie::protocol::serialize_voice_packet(packet);
 
-        if (std::find(dropped_blocks.begin(), dropped_blocks.end(), block_index) != dropped_blocks.end()) {
+        if (std::find(dropped_packets.begin(), dropped_packets.end(), packet_index) != dropped_packets.end()) {
             continue;
         }
 
@@ -100,18 +112,50 @@ std::vector<std::int16_t> roundtrip_packets(
         require(
             walkie::protocol::parse_voice_packet(wire.data(), wire.size(), parsed),
             "parse_voice_packet failed");
+        require(parsed.sequence == block_index, "packet sequence mismatch");
+        require(parsed.block_count == packet_block_count, "packet block count mismatch");
 
-        walkie::adpcm::Block unpacked{};
-        walkie::protocol::extract_block(parsed, unpacked);
+        for (std::size_t packet_block = 0; packet_block < parsed.block_count; ++packet_block) {
+            walkie::adpcm::Block unpacked{};
+            require(
+                walkie::protocol::extract_block(parsed, packet_block, unpacked),
+                "extract_block failed");
 
-        std::array<std::int16_t, walkie::adpcm::kSamplesPerFrame> block_pcm{};
-        require(
-            walkie::adpcm::decode_block(unpacked, block_pcm.data(), block_pcm.size()),
-            "decode_block failed");
-        decoded.insert(decoded.end(), block_pcm.begin(), block_pcm.end());
+            std::array<std::int16_t, walkie::adpcm::kSamplesPerFrame> block_pcm{};
+            require(
+                walkie::adpcm::decode_block(unpacked, block_pcm.data(), block_pcm.size()),
+                "decode_block failed");
+            decoded.insert(decoded.end(), block_pcm.begin(), block_pcm.end());
+        }
     }
 
     return decoded;
+}
+
+void test_partial_packet_metadata() {
+    const auto pcm = generate_sine(3, 330.0, 6000.0);
+    std::array<walkie::adpcm::Block, 3> blocks{};
+    for (std::size_t i = 0; i < blocks.size(); ++i) {
+        require(
+            walkie::adpcm::encode_block(
+                pcm.data() + (i * walkie::adpcm::kSamplesPerFrame),
+                walkie::adpcm::kSamplesPerFrame,
+                blocks[i]),
+            "partial packet encode failed");
+    }
+
+    walkie::protocol::VoicePacket packet{};
+    require(walkie::protocol::fill_voice_packet(packet, 42, blocks.data(), blocks.size()), "partial fill failed");
+    const auto wire = walkie::protocol::serialize_voice_packet(packet);
+
+    walkie::protocol::VoicePacket parsed{};
+    require(walkie::protocol::parse_voice_packet(wire.data(), wire.size(), parsed), "partial parse failed");
+    require(parsed.sequence == 42, "partial packet sequence mismatch");
+    require(parsed.block_count == blocks.size(), "partial packet block count mismatch");
+    require(
+        parsed.sample_count == (blocks.size() * walkie::adpcm::kSamplesPerFrame),
+        "partial packet sample count mismatch");
+    std::cout << "PASS: partial_packet_metadata\n";
 }
 
 void test_silence_round_trip() {
@@ -142,35 +186,38 @@ void test_clipped_signal_round_trip() {
 }
 
 void test_lost_middle_block_does_not_corrupt_following_block() {
-    const auto pcm = generate_sine(4, 523.25, 10000.0);
+    const auto pcm = generate_sine(12, 523.25, 10000.0);
 
     walkie::adpcm::Block reference_block{};
     require(
         walkie::adpcm::encode_block(
-            pcm.data() + (3 * walkie::adpcm::kSamplesPerFrame),
+            pcm.data() + (10 * walkie::adpcm::kSamplesPerFrame),
             walkie::adpcm::kSamplesPerFrame,
             reference_block),
         "reference encode failed");
 
     walkie::protocol::VoicePacket packet{};
-    walkie::protocol::fill_voice_packet(packet, 3, reference_block);
+    require(walkie::protocol::fill_voice_packet(packet, 10, &reference_block, 1), "reference fill failed");
     auto wire = walkie::protocol::serialize_voice_packet(packet);
     walkie::protocol::VoicePacket parsed{};
     require(walkie::protocol::parse_voice_packet(wire.data(), wire.size(), parsed), "reference parse failed");
 
     walkie::adpcm::Block unpacked{};
-    walkie::protocol::extract_block(parsed, unpacked);
+    require(walkie::protocol::extract_block(parsed, 0, unpacked), "reference extract failed");
     std::array<std::int16_t, walkie::adpcm::kSamplesPerFrame> expected{};
     require(walkie::adpcm::decode_block(unpacked, expected.data(), expected.size()), "reference decode failed");
 
     const auto after_drop = roundtrip_packets(pcm, {1});
     require(
-        after_drop.size() == walkie::adpcm::kSamplesPerFrame * 3,
-        "unexpected output size after block drop");
+        after_drop.size() == walkie::adpcm::kSamplesPerFrame * 7,
+        "unexpected output size after packet drop");
 
-    const auto tail_begin = after_drop.end() - static_cast<std::ptrdiff_t>(walkie::adpcm::kSamplesPerFrame);
-    require(std::equal(expected.begin(), expected.end(), tail_begin), "following block changed after packet loss");
-    std::cout << "PASS: lost_middle_block_does_not_corrupt_following_block\n";
+    const auto recovered_begin =
+        after_drop.begin() + static_cast<std::ptrdiff_t>(5 * walkie::adpcm::kSamplesPerFrame);
+    require(
+        std::equal(expected.begin(), expected.end(), recovered_begin),
+        "following packet changed after packet loss");
+    std::cout << "PASS: lost_middle_packet_does_not_corrupt_following_packet\n";
 }
 
 void test_packet_loop_end_to_end() {
@@ -185,6 +232,7 @@ void test_packet_loop_end_to_end() {
 }  // namespace
 
 int main() {
+    test_partial_packet_metadata();
     test_silence_round_trip();
     test_sine_round_trip_quality();
     test_clipped_signal_round_trip();
