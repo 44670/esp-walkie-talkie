@@ -9,7 +9,7 @@ namespace {
 
 constexpr const char* kTag = "cores3se_audio";
 
-constexpr int kI2sPort = I2S_NUM_1;
+constexpr auto kI2sPort = I2S_NUM_1;
 constexpr std::uint32_t kI2cTimeoutMs = 1000;
 constexpr std::size_t kDmaDescCount = 6;
 constexpr std::int32_t kMicMagnification = 2;
