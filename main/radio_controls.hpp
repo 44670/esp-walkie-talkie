@@ -1,12 +1,39 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstring>
 
 namespace handset {
 
 using Name = std::array<char, 9>;
 using Address = std::array<std::uint8_t, 6>;
+
+struct BatteryGauge {
+    int millivolts = -1;
+    int percent = -1;
+    std::uint32_t readings = 0;
+
+    void update(int mv) {
+        if (mv < 2700 || mv > 4450) {
+            millivolts = percent = -1;
+            return;
+        }
+        // Smooth small ADC fluctuations in the estimate. Diagnostics show the latest sample.
+        if (millivolts < 0) recent.fill(mv);
+        millivolts = mv;
+        recent[readings % recent.size()] = mv;
+        ++readings;
+        int total = 0;
+        for (int sample : recent) total += sample;
+        int average = total / static_cast<int>(recent.size());
+        percent = std::clamp((average - 3300) / 9, 0, 100);
+    }
+
+private:
+    std::array<int, 4> recent{};
+};
 
 inline bool name_char(char c) {
     return (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
@@ -78,6 +105,83 @@ struct Speaker {
         partial[pos + 1] = b;
         if (last) name = partial;
         expected = last ? 0 : pair + 1;
+    }
+};
+
+enum class Page { Home, Menu, Name, Diagnostics };
+
+struct Controls {
+    enum Item { Nickname, Channel, Volume, EndBeep, Diagnostics, Count };
+
+    Page page = Page::Home;
+    int selected = Nickname;
+    Name draft{};
+
+    // Return true only when a setting changes.
+    bool press(char key, Settings& settings) {
+        const bool back = key == '`' || key == '\b';
+        if (page == Page::Name) {
+            auto len = std::strlen(draft.data());
+            if (key == '`') page = Page::Menu;
+            else if (key == '\b' && len) draft[len - 1] = 0;
+            else if (name_char(key) && len < draft.size() - 1) draft[len] = key;
+            else if (key == '\n' && len) {
+                page = Page::Menu;
+                if (settings.name == draft) return false;
+                settings.name = draft;
+                return true;
+            }
+            return false;
+        }
+        if (page == Page::Diagnostics) {
+            if (back || key == 'D' || key == 'M' || key == '\n') page = Page::Home;
+            return false;
+        }
+        if (key == 'M' || back) {
+            page = page == Page::Home && !back ? Page::Menu : Page::Home;
+            return false;
+        }
+        if (key == 'D') {
+            page = Page::Diagnostics;
+            return false;
+        }
+        const bool menu = page == Page::Menu;
+        if (menu && (key == ';' || key == '.' || key == '\t')) {
+            selected = (selected + (key == ';' ? Count - 1 : 1)) % Count;
+            return false;
+        }
+        if (menu && key == '\n') {
+            if (selected == Nickname) {
+                draft = {};
+                page = Page::Name;
+            } else if (selected == Diagnostics) page = Page::Diagnostics;
+            else if (selected == EndBeep) {
+                settings.beep = !settings.beep;
+                return true;
+            } else page = Page::Home;
+            return false;
+        }
+        const int dir = (key == ']' || key == '/') - (key == '[' || key == ',');
+        if (key == '-' || key == '=' || (dir && menu && selected == Volume)) {
+            int delta = dir ? dir : (key == '=' ? 1 : -1);
+            int volume = std::clamp(settings.volume + delta, 0, 10);
+            if (volume == settings.volume) return false;
+            settings.volume = volume;
+        } else if (dir && (!menu || selected == Channel)) {
+            settings.channel = (settings.channel + 10 + dir) % 11 + 1;
+        } else if (dir && menu && selected == EndBeep) {
+            settings.beep = !settings.beep;
+        } else return false;
+        return true;
+    }
+};
+
+struct TalkButton {
+    bool blocked = false;
+    bool update(bool held, bool busy, bool home) {
+        if (!held) blocked = false;
+        else if (busy || !home) blocked = true;
+        return held && !blocked;
     }
 };
 

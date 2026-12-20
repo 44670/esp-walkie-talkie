@@ -3,8 +3,29 @@
 
 #include <cassert>
 #include <cstring>
+#include <string_view>
 
 using namespace handset;
+
+void test_battery() {
+    BatteryGauge gauge;
+    assert(gauge.percent == -1 && gauge.readings == 0);
+    for (int mv : {4090, 4086, 4094, 4086}) {
+        gauge.update(mv);
+        assert(gauge.millivolts == mv && gauge.percent == 87);
+    }
+    assert(gauge.readings == 4);
+    for (int i = 0; i < 4; ++i) gauge.update(3750);
+    assert(gauge.percent == 50 && gauge.readings == 8);
+    gauge.update(-1);
+    assert(gauge.percent == -1 && gauge.readings == 8);
+    gauge.update(4250);
+    assert(gauge.percent == 100 && gauge.readings == 9);
+    gauge.update(4500);
+    assert(gauge.percent == -1);
+    gauge.update(3200);
+    assert(gauge.percent == 0);
+}
 
 void test_channels() {
     using namespace walkie::protocol;
@@ -119,9 +140,66 @@ void test_rename() {
     assert(!speaker.name[0]);
 }
 
+void test_controls() {
+    Controls ui;
+    Settings prefs;
+    prefs.name = {'A'};
+    auto press = [&](char key) { return ui.press(key, prefs); };
+
+    for (int channel = 7; channel <= 11; ++channel) {
+        assert(press(']') && prefs.channel == channel);
+    }
+    assert(press(']') && prefs.channel == 1);
+    assert(press('[') && prefs.channel == 11);
+    assert(!press('M') && ui.page == Page::Menu);
+    assert(!press(';') && ui.selected == Controls::Diagnostics);
+    assert(!press('.') && ui.selected == Controls::Nickname);
+    assert(!press('\n') && ui.page == Page::Name);
+    assert(!press('\n') && ui.page == Page::Name);
+    assert(!press('X'));
+    assert(!press('`') && ui.page == Page::Menu && prefs.name == Name{'A'});
+
+    assert(!press('\n'));
+    for (char c : std::string_view("M!D1234567")) assert(!press(c));
+    assert(!press('\b') && !press('Z'));
+    assert(press('\n') && ui.page == Page::Menu);
+    assert(std::strcmp(prefs.name.data(), "MD12345Z") == 0);
+    assert(!press('\t') && ui.selected == Controls::Channel);
+    assert(press('/') && prefs.channel == 1);
+    assert(!press('.') && ui.selected == Controls::Volume);
+    assert(press(']') && prefs.volume == 8 && prefs.channel == 1);
+    assert(press('=') && press('=') && !press('=') && prefs.volume == 10);
+    for (int i = 0; i < 10; ++i) assert(press('-'));
+    assert(!press('-') && prefs.volume == 0);
+    assert(!press('.') && ui.selected == Controls::EndBeep);
+    assert(press('\n') && prefs.beep);
+    assert(press('[') && !prefs.beep);
+    assert(!press('.') && !press('\n') && ui.page == Page::Diagnostics);
+    assert(!press('`') && ui.page == Page::Home);
+    assert(!press('D') && ui.page == Page::Diagnostics);
+    assert(!press('D') && ui.page == Page::Home);
+    assert(prefs.valid());
+}
+
+void test_talk_button() {
+    TalkButton button;
+    assert(!button.update(true, true, true));
+    assert(!button.update(true, false, true));
+    assert(!button.update(false, false, true));
+    assert(button.update(true, false, true));
+    assert(!button.update(false, false, true));
+    assert(!button.update(true, false, false));
+    assert(!button.update(true, false, true));
+    assert(!button.update(false, false, true));
+    assert(button.update(true, false, true));
+}
+
 int main() {
+    test_battery();
     test_channels();
     test_settings();
     test_names();
     test_rename();
+    test_controls();
+    test_talk_button();
 }

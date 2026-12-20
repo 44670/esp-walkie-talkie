@@ -3,6 +3,7 @@
 #include "walkie_board.hpp"
 
 #include <array>
+#include <string_view>
 #include <cstdint>
 
 #include <esp_lcd_types.h>
@@ -27,6 +28,8 @@ public:
     const char* input_name() const override {
         return "keyboard";
     }
+
+    std::string_view keys() const { return {keys_.data(), key_count_}; }
 
     bool left_ctrl_down() const;
     bool ptt_down() const override {
@@ -83,6 +86,8 @@ private:
     esp_lcd_panel_io_handle_t lcd_io_ = nullptr;
     std::uint16_t lcd_colstart_ = 0;
     std::uint16_t lcd_rowstart_ = 0;
+    std::array<char, 16> keys_{};
+    std::size_t key_count_ = 0;
     bool keyboard_ready_ = false;
     std::array<std::array<bool, 14>, 4> pressed_cells_{};
 };

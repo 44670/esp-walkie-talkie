@@ -226,6 +226,10 @@ bool CardputerAdvBoard::begin() {
 }
 
 void CardputerAdvBoard::update() {
+    static constexpr char layout[4][15] = {
+        "`1234567890-=\b", "\tQWERTYUIOP[]\\", "  ASDFGHJKL;'\n", "   ZXCVBNM,./ "
+    };
+    key_count_ = 0;
     if (!keyboard_ready_ || tca_dev_ == nullptr) {
         return;
     }
@@ -243,6 +247,10 @@ void CardputerAdvBoard::update() {
         KeyEvent event = decode_event(raw);
         if (!remap_event(event)) {
             continue;
+        }
+        if (event.pressed && !pressed_cells_[event.row][event.col] && key_count_ < keys_.size()) {
+            const char key = layout[event.row][event.col];
+            if (key != ' ') keys_[key_count_++] = key;
         }
         pressed_cells_[event.row][event.col] = event.pressed;
     }

@@ -24,12 +24,28 @@ Board selection is compile-time configurable through Kconfig:
 
 The Kconfig default is `Cardputer ADV`. Select `M5Stack CoreS3 SE` explicitly when needed.
 
+## Cardputer ADV controls
+
+Set all radios to the same channel. Channel 6 is the default and works with the
+original firmware. If the channel is busy, release Ctrl and try again when it clears.
+
+| Key | Action |
+| --- | --- |
+| Hold `Ctrl` | Talk. Release to listen. |
+| `[` / `]` | Change channel (1–11) |
+| `-` / `=` | Adjust speaker volume (0–10) |
+| `M` | Set your nickname, channel, volume or end beep |
+| `D` | Show diagnostics |
+
+In the menu, use `;` and `.` to move, `[` and `]` to adjust, and `Esc` to exit.
+Press `Enter` on Nickname, type up to eight letters or digits, then press `Enter` to save.
+
 ## Project Layout
 
 - `main/app_main.cpp`
   Main loop, status UI, push-to-talk flow.
 - `main/walkie_radio.cpp`
-  Raw Wi-Fi TX/RX, fixed channel, LR mode, promiscuous callback and RX queue.
+  Raw Wi-Fi TX/RX, channel selection, LR mode, promiscuous callback and RX queue.
 - `main/audio_pipeline.cpp`
   Mic/speaker pipeline, frontend processing, ADPCM encode/decode, loopback mode.
 - `main/walkie_board.cpp`
@@ -125,7 +141,7 @@ This is useful for audio bring-up before raw Wi-Fi is validated.
 
 ## Known Limits
 
-- The link is intentionally simple: fixed channel, fixed raw frame format, no discovery, no pairing.
+- The link broadcasts without discovery or pairing. Only one person should speak at a time.
 - RX power saving is not a focus right now; the raw receiver uses promiscuous mode.
 - `M5Stack CoreS3 SE` support follows the shared upstream `CoreS3/CoreS3SE` hardware path and should still be treated as bring-up quality until fully validated on hardware.
 - The project prefers primary references from `esp-idf` and the official M5 libraries in `refs/` over guesswork when changing low-level drivers.

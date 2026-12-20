@@ -4,6 +4,7 @@ idf_component_register(
         "audio_backend.cpp"
         "audio_pipeline.cpp"
         "cardputer_adv_board.cpp"
+        "cardputer_ui.cpp"
         "cardputer_adv_audio_backend.cpp"
         "cores3se_audio_backend.cpp"
         "cores3se_board.cpp"
@@ -13,6 +14,7 @@ idf_component_register(
         "."
     REQUIRES
         walkie_common
+        esp_adc
         esp_event
         esp_driver_gpio
         esp_driver_i2c
