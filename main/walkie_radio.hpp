@@ -14,11 +14,16 @@ class WalkieRadio {
 public:
     struct Config {
         std::uint8_t channel = 6;
-        std::array<std::uint8_t, 6> bssid = {0x02, 0x57, 0x54, 0x54, 0x4B, 0x31};
+        walkie::protocol::Bssid bssid = walkie::protocol::kDefaultBssid;
         std::array<std::uint8_t, 6> destination = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+
+        walkie::protocol::Bssid channel_bssid() const {
+            return walkie::protocol::channel_bssid(bssid, channel);
+        }
     };
 
     struct RxPacket {
+        std::array<std::uint8_t, 6> sender{};
         walkie::protocol::VoicePacket packet{};
         std::int8_t rssi = 0;
         std::uint32_t timestamp_us = 0;
@@ -34,6 +39,8 @@ public:
 
     bool begin();
     bool begin(const Config& config);
+    bool change_channel(std::uint8_t channel);
+    bool pending() const { return uxQueueMessagesWaiting(rx_queue_) > 0; }
     bool send_voice(const walkie::protocol::VoicePacket& packet);
     bool receive(RxPacket& packet, TickType_t timeout_ticks = 0);
     std::size_t drain();
@@ -65,11 +72,7 @@ private:
         std::uint8_t payload[sizeof(walkie::protocol::VoicePacket)];
     } __attribute__((packed));
 
-    struct QueueItem {
-        walkie::protocol::VoicePacket packet{};
-        std::int8_t rssi = 0;
-        std::uint32_t timestamp_us = 0;
-    };
+    using QueueItem = RxPacket;
 
     static void promiscuous_rx_cb(void* buf, wifi_promiscuous_pkt_type_t type);
     void handle_promiscuous_packet(const wifi_promiscuous_pkt_t* packet, wifi_promiscuous_pkt_type_t type);

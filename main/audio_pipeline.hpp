@@ -1,6 +1,7 @@
 #pragma once
 
 #include "audio_backend.hpp"
+#include "radio_controls.hpp"
 #include "sdkconfig.h"
 #include "walkie_radio.hpp"
 
@@ -26,6 +27,17 @@ public:
     bool begin(WalkieRadio* radio, i2c_master_bus_handle_t i2c_bus);
     void set_push_to_talk(bool enabled);
     void tick();
+    void configure(const handset::Settings& settings) {
+        backend_->volume = settings.volume;
+        name_ = settings.name;
+        beep_ = settings.beep;
+    }
+    const handset::Speaker& speaker() const { return speaker_; }
+    void clear_speaker() {
+        speaker_ = {};
+        last_rssi_ = 0;
+        have_last_rx_sequence_ = false;
+    }
 
     bool transmitting() const {
         return transmitting_;
@@ -84,7 +96,13 @@ private:
     void service_rx();
     bool read_exact(void* data, std::size_t size_bytes, std::uint32_t timeout_ms);
     bool write_exact(const void* data, std::size_t size_bytes, std::uint32_t timeout_ms);
+    void append_end_beep();
+    void append_block();
     void flush_tx_packet();
+    handset::Name name_{};
+    handset::Speaker speaker_{};
+    unsigned name_pair_ = 0;
+    bool beep_ = false;
     void reset_tx_session_stats();
     void log_tx_session_stats() const;
 #if CONFIG_WALKIE_LOOPBACK_TEST

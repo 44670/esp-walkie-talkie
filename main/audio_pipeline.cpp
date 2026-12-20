@@ -102,10 +102,14 @@ void WalkieAudioPipeline::set_push_to_talk(bool enabled) {
         tx_packet_block_count_ = 0;
         mic_frontend_state_ = {};
         mic_warmup_frames_ = kMicStartupDiscardFrames;
+        name_pair_ = 0;
         reset_tx_session_stats();
         enter_tx_mode();
     } else {
 #if !CONFIG_WALKIE_LOOPBACK_TEST
+        if (beep_ && tx_session_stats_.frames > 0) {
+            append_end_beep();
+        }
         flush_tx_packet();
 #endif
         if (!enter_rx_mode()) {
@@ -209,11 +213,7 @@ void WalkieAudioPipeline::service_tx() {
         return;
     }
 
-    s_tx_packet_blocks_[tx_packet_block_count_] = s_tx_block_;
-    ++tx_packet_block_count_;
-    if (tx_packet_block_count_ == walkie::protocol::kBlocksPerPacket) {
-        flush_tx_packet();
-    }
+    append_block();
 #endif
 
     ++stats_.tx_frames;
@@ -234,19 +234,23 @@ void WalkieAudioPipeline::service_rx() {
         return;
     }
 
-    while (radio_->receive(s_rx_packet_, 2)) {
+    // Return to keyboard polling between packets even during continuous playback.
+    if (radio_->receive(s_rx_packet_, 2)) {
         const auto& packet = s_rx_packet_.packet;
         const std::uint32_t block_count = packet.block_count;
 
         stats_.rx_frames += block_count;
         last_rssi_ = s_rx_packet_.rssi;
 
+        if (speaker_.address != s_rx_packet_.sender) have_last_rx_sequence_ = false;
         if (have_last_rx_sequence_) {
             const std::uint32_t expected = last_rx_sequence_ + 1;
+            if (packet.sequence != expected) speaker_.expected = 0;
             if (packet.sequence > expected) {
                 stats_.lost_frames += (packet.sequence - expected);
             }
         }
+        speaker_.receive(s_rx_packet_.sender, packet.flags);
         have_last_rx_sequence_ = true;
         last_rx_sequence_ = packet.sequence + block_count - 1;
 
@@ -329,6 +333,27 @@ bool WalkieAudioPipeline::write_exact(const void* data, std::size_t size_bytes, 
     return backend_->write_exact(data, size_bytes, timeout_ms);
 }
 
+void WalkieAudioPipeline::append_end_beep() {
+    // One cycle of a 1 kHz tone at 8 kHz.
+    constexpr std::array<std::int16_t, 8> cycle{0, 1800, 2550, 1800, 0, -1800, -2550, -1800};
+    for (std::size_t i = 0; i < s_tx_pcm_.size(); ++i) {
+        s_tx_pcm_[i] = cycle[i % cycle.size()];
+    }
+
+    // Repeat the same 20 ms block three times for a 60 ms beep.
+    if (!walkie::adpcm::encode_block(s_tx_pcm_.data(), s_tx_pcm_.size(), s_tx_block_)) {
+        return;
+    }
+    for (int i = 0; i < 3; ++i) {
+        append_block();
+    }
+}
+
+void WalkieAudioPipeline::append_block() {
+    s_tx_packet_blocks_[tx_packet_block_count_++] = s_tx_block_;
+    if (tx_packet_block_count_ == walkie::protocol::kBlocksPerPacket) flush_tx_packet();
+}
+
 void WalkieAudioPipeline::flush_tx_packet() {
     if (tx_packet_block_count_ == 0) {
         return;
@@ -340,6 +365,7 @@ void WalkieAudioPipeline::flush_tx_packet() {
         next_tx_sequence_,
         s_tx_packet_blocks_.data(),
         block_count);
+    s_tx_voice_packet_.flags = handset::next_name_pair(name_, name_pair_);
     const bool sent = packet_ready && radio_ != nullptr && radio_->send_voice(s_tx_voice_packet_);
     if (!sent) {
         stats_.tx_failures += block_count;

@@ -1,3 +1,4 @@
+#include "cardputer_ui.hpp"
 #include "audio_pipeline.hpp"
 #include "sdkconfig.h"
 #include "walkie_board.hpp"
@@ -251,6 +252,10 @@ extern "C" void app_main() {
         }
     }
 
+#if CONFIG_WALKIE_BOARD_CARDPUTER_ADV && !CONFIG_WALKIE_LOOPBACK_TEST
+    run_cardputer(static_cast<CardputerAdvBoard&>(board), radio, audio);
+    return;
+#endif
     std::uint64_t last_render_us = 0;
     for (;;) {
         board.update();
