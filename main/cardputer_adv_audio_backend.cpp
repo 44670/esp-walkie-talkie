@@ -6,6 +6,8 @@
 #include <limits>
 
 #include <esp_log.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 
 namespace {
 
@@ -29,32 +31,31 @@ struct CodecReg {
     std::uint8_t value;
 };
 
-constexpr CodecReg kSpeakerEnableSeq[] = {
-    {0x00, 0x80},
-    {0x01, 0xB5},
-    {0x02, 0x18},
-    {0x0D, 0x01},
-    {0x12, 0x00},
-    {0x13, 0x10},
-    {0x32, 0xBF},
-    {0x37, 0x08},
-};
+constexpr CodecReg kCodecStartup[] = {
+    {0x00, 0x00},  // Release reset.
+    {0x00, 0x80},  // Start the codec state machine.
+    {0x31, 0x60},  // Mute the DAC during power-up.
 
-constexpr CodecReg kMicEnableSeq[] = {
-    {0x00, 0x80},
-    {0x01, 0xBA},
-    {0x02, 0x18},
-    {0x0D, 0x01},
-    {0x0E, 0x02},
-    {0x14, 0x10},
-    {0x17, 0xBF},
-    {0x1C, 0x6A},
-};
+    // Shared clock and serial audio format.
+    {0x01, 0xBF},  // Use BCLK for both ADC and DAC clocks.
+    {0x02, 0x18},  // Multiply BCLK by 8 for a 2.048 MHz internal clock.
+    {0x09, 0x0C},  // 16-bit I2S input to the DAC.
+    {0x0A, 0x0C},  // 16-bit I2S output from the ADC.
 
-constexpr CodecReg kMicDisableSeq[] = {
-    {0x0D, 0xFC},
-    {0x0E, 0x6A},
-    {0x00, 0x00},
+    // Cycling the analog bias between modes causes a pop even with silent PCM.
+    {0x0D, 0x01},  // Enable analog bias and charge VMID.
+
+    // Microphone input.
+    {0x0E, 0x02},  // Enable the preamp and ADC modulator.
+    {0x14, 0x10},  // Select the differential mic input at 0 dB gain.
+    {0x17, 0xBF},  // ADC volume at 0 dB.
+    {0x1C, 0x6A},  // Bypass ADC EQ and enable the dynamic high-pass filter.
+
+    // Speaker output.
+    {0x12, 0x00},  // Power up the DAC.
+    {0x13, 0x10},  // Enable the headphone driver.
+    {0x32, 0xBF},  // DAC volume at 0 dB.
+    {0x37, 0x08},  // Bypass DAC EQ.
 };
 
 bool check_ok(esp_err_t err, const char* what) {
@@ -123,30 +124,68 @@ bool CardputerAdvAudioBackend::begin(i2c_master_bus_handle_t i2c_bus) {
     return true;
 }
 
-bool CardputerAdvAudioBackend::enter_tx_mode(std::uint32_t sample_rate_hz, std::size_t frame_samples) {
-    shutdown_speaker_i2s();
-    if (!enable_codec_mic(true)) {
-        return false;
-    }
-    if (!init_mic_i2s(sample_rate_hz, frame_samples)) {
-        enable_codec_mic(false);
-        return false;
-    }
-    return true;
+bool CardputerAdvAudioBackend::enter_tx_mode(std::uint32_t, std::size_t) {
+    // Only capture samples while push-to-talk is held.
+    return check_ok(i2s_channel_enable(mic_chan_), "start mic capture");
 }
 
 bool CardputerAdvAudioBackend::enter_rx_mode(std::uint32_t sample_rate_hz, std::size_t frame_samples) {
-    shutdown_mic_i2s();
-    if (!enable_codec_mic(false)) {
+    // The pipeline enters receive mode at startup and after each transmission.
+    if (speaker_chan_ == nullptr) {
+        return init_audio_bus(sample_rate_hz, frame_samples) && init_codec();
+    }
+    return check_ok(i2s_channel_disable(mic_chan_), "stop mic capture");
+}
+
+bool CardputerAdvAudioBackend::init_audio_bus(std::uint32_t sample_rate_hz, std::size_t frame_samples) {
+    // Keep the speaker clock running and send zeros while playback is idle.
+    i2s_chan_config_t channels = I2S_CHANNEL_DEFAULT_CONFIG(kI2sPort, I2S_ROLE_MASTER);
+    channels.dma_desc_num = kDmaDescCount;
+    channels.dma_frame_num = frame_samples;
+    channels.auto_clear = true;
+    if (!check_ok(i2s_new_channel(&channels, &speaker_chan_, &mic_chan_), "create audio channels")) {
         return false;
     }
-    if (!enable_codec_speaker(true)) {
+
+    i2s_std_config_t cfg{};
+    cfg.clk_cfg = make_clk_cfg(sample_rate_hz);
+    cfg.slot_cfg = make_slot_cfg(I2S_STD_SLOT_BOTH);
+    cfg.gpio_cfg.mclk = I2S_GPIO_UNUSED;
+    cfg.gpio_cfg.bclk = kI2sBckPin;
+    cfg.gpio_cfg.ws = kI2sWsPin;
+    cfg.gpio_cfg.dout = kI2sDataOutPin;
+    cfg.gpio_cfg.din = kI2sDataInPin;
+    if (!check_ok(i2s_channel_init_std_mode(speaker_chan_, &cfg), "init speaker channel")) {
         return false;
     }
-    if (!init_speaker_i2s(sample_rate_hz, frame_samples)) {
+    cfg.slot_cfg = make_slot_cfg(I2S_STD_SLOT_RIGHT);
+    if (!check_ok(i2s_channel_init_std_mode(mic_chan_, &cfg), "init mic channel")) {
         return false;
     }
-    return true;
+    return check_ok(i2s_channel_enable(speaker_chan_), "start audio clocks");
+}
+
+bool CardputerAdvAudioBackend::init_codec() {
+    // Hold the digital blocks in reset before applying the startup sequence.
+    if (!write_codec_reg(0x00, 0x1F)) {
+        return false;
+    }
+    vTaskDelay(pdMS_TO_TICKS(20));
+
+    for (const auto& reg : kCodecStartup) {
+        if (!write_codec_reg(reg.reg, reg.value)) {
+            return false;
+        }
+    }
+
+    // Let the analog bias settle before unmuting the DAC.
+    vTaskDelay(pdMS_TO_TICKS(256));
+    return write_codec_reg(0x31, 0x00);
+}
+
+bool CardputerAdvAudioBackend::write_codec_reg(std::uint8_t reg, std::uint8_t value) {
+    const std::uint8_t bytes[] = {reg, value};
+    return check_ok(i2c_master_transmit(codec_dev_, bytes, sizeof(bytes), -1), "write ES8311 register");
 }
 
 bool CardputerAdvAudioBackend::read_exact(void* data, std::size_t size_bytes, std::uint32_t timeout_ms) {
@@ -230,123 +269,4 @@ void CardputerAdvAudioBackend::apply_speaker_output(std::int16_t* samples, std::
     for (std::size_t i = 0; i < sample_count; ++i) {
         samples[i] = walkie::adpcm::clamp_predictor(static_cast<std::int32_t>(samples[i]) * kSpeakerGain);
     }
-}
-
-bool CardputerAdvAudioBackend::enable_codec_mic(bool enabled) {
-    if (codec_dev_ == nullptr) {
-        return false;
-    }
-
-    const CodecReg* seq = enabled ? kMicEnableSeq : kMicDisableSeq;
-    const std::size_t seq_len = enabled ? (sizeof(kMicEnableSeq) / sizeof(kMicEnableSeq[0]))
-                                        : (sizeof(kMicDisableSeq) / sizeof(kMicDisableSeq[0]));
-    for (std::size_t i = 0; i < seq_len; ++i) {
-        const std::uint8_t bytes[] = {seq[i].reg, seq[i].value};
-        if (!check_ok(i2c_master_transmit(codec_dev_, bytes, sizeof(bytes), -1), "write ES8311 mic reg")) {
-            return false;
-        }
-    }
-    return true;
-}
-
-bool CardputerAdvAudioBackend::enable_codec_speaker(bool enabled) {
-    if (!enabled) {
-        return true;
-    }
-    if (codec_dev_ == nullptr) {
-        return false;
-    }
-
-    for (const auto& reg : kSpeakerEnableSeq) {
-        const std::uint8_t bytes[] = {reg.reg, reg.value};
-        if (!check_ok(i2c_master_transmit(codec_dev_, bytes, sizeof(bytes), -1), "write ES8311 speaker reg")) {
-            return false;
-        }
-    }
-    return true;
-}
-
-bool CardputerAdvAudioBackend::init_mic_i2s(std::uint32_t sample_rate_hz, std::size_t frame_samples) {
-    shutdown_mic_i2s();
-
-    i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(kI2sPort, I2S_ROLE_MASTER);
-    chan_cfg.dma_desc_num = kDmaDescCount;
-    chan_cfg.dma_frame_num = frame_samples;
-    if (!check_ok(i2s_new_channel(&chan_cfg, nullptr, &mic_chan_), "create mic channel")) {
-        mic_chan_ = nullptr;
-        return false;
-    }
-
-    i2s_std_config_t std_cfg{};
-    std_cfg.clk_cfg = make_clk_cfg(sample_rate_hz);
-    std_cfg.slot_cfg = make_slot_cfg(I2S_STD_SLOT_RIGHT);
-    std_cfg.gpio_cfg.mclk = I2S_GPIO_UNUSED;
-    std_cfg.gpio_cfg.bclk = kI2sBckPin;
-    std_cfg.gpio_cfg.ws = kI2sWsPin;
-    std_cfg.gpio_cfg.dout = I2S_GPIO_UNUSED;
-    std_cfg.gpio_cfg.din = kI2sDataInPin;
-    std_cfg.gpio_cfg.invert_flags.mclk_inv = false;
-    std_cfg.gpio_cfg.invert_flags.bclk_inv = false;
-    std_cfg.gpio_cfg.invert_flags.ws_inv = false;
-    if (!check_ok(i2s_channel_init_std_mode(mic_chan_, &std_cfg), "init mic std mode")) {
-        shutdown_mic_i2s();
-        return false;
-    }
-    if (!check_ok(i2s_channel_enable(mic_chan_), "enable mic channel")) {
-        shutdown_mic_i2s();
-        return false;
-    }
-    return true;
-}
-
-bool CardputerAdvAudioBackend::init_speaker_i2s(std::uint32_t sample_rate_hz, std::size_t frame_samples) {
-    shutdown_speaker_i2s();
-
-    i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(kI2sPort, I2S_ROLE_MASTER);
-    chan_cfg.dma_desc_num = kDmaDescCount;
-    chan_cfg.dma_frame_num = frame_samples;
-    chan_cfg.auto_clear = true;
-    if (!check_ok(i2s_new_channel(&chan_cfg, &speaker_chan_, nullptr), "create speaker channel")) {
-        speaker_chan_ = nullptr;
-        return false;
-    }
-
-    i2s_std_config_t std_cfg{};
-    std_cfg.clk_cfg = make_clk_cfg(sample_rate_hz);
-    std_cfg.slot_cfg = make_slot_cfg(I2S_STD_SLOT_BOTH);
-    std_cfg.gpio_cfg.mclk = I2S_GPIO_UNUSED;
-    std_cfg.gpio_cfg.bclk = kI2sBckPin;
-    std_cfg.gpio_cfg.ws = kI2sWsPin;
-    std_cfg.gpio_cfg.dout = kI2sDataOutPin;
-    std_cfg.gpio_cfg.din = I2S_GPIO_UNUSED;
-    std_cfg.gpio_cfg.invert_flags.mclk_inv = false;
-    std_cfg.gpio_cfg.invert_flags.bclk_inv = false;
-    std_cfg.gpio_cfg.invert_flags.ws_inv = false;
-    if (!check_ok(i2s_channel_init_std_mode(speaker_chan_, &std_cfg), "init speaker std mode")) {
-        shutdown_speaker_i2s();
-        return false;
-    }
-    if (!check_ok(i2s_channel_enable(speaker_chan_), "enable speaker channel")) {
-        shutdown_speaker_i2s();
-        return false;
-    }
-    return true;
-}
-
-void CardputerAdvAudioBackend::shutdown_mic_i2s() {
-    if (mic_chan_ == nullptr) {
-        return;
-    }
-    i2s_channel_disable(mic_chan_);
-    i2s_del_channel(mic_chan_);
-    mic_chan_ = nullptr;
-}
-
-void CardputerAdvAudioBackend::shutdown_speaker_i2s() {
-    if (speaker_chan_ == nullptr) {
-        return;
-    }
-    i2s_channel_disable(speaker_chan_);
-    i2s_del_channel(speaker_chan_);
-    speaker_chan_ = nullptr;
 }

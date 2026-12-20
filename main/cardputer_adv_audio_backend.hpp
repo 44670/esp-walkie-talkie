@@ -19,12 +19,9 @@ public:
     void apply_speaker_output(std::int16_t* samples, std::size_t sample_count) const override;
 
 private:
-    bool enable_codec_mic(bool enabled);
-    bool enable_codec_speaker(bool enabled);
-    bool init_mic_i2s(std::uint32_t sample_rate_hz, std::size_t frame_samples);
-    bool init_speaker_i2s(std::uint32_t sample_rate_hz, std::size_t frame_samples);
-    void shutdown_mic_i2s();
-    void shutdown_speaker_i2s();
+    bool init_audio_bus(std::uint32_t sample_rate_hz, std::size_t frame_samples);
+    bool init_codec();
+    bool write_codec_reg(std::uint8_t reg, std::uint8_t value);
 
     i2c_master_dev_handle_t codec_dev_ = nullptr;
     i2s_chan_handle_t mic_chan_ = nullptr;
