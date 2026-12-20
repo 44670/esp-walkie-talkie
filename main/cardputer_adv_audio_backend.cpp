@@ -24,7 +24,8 @@ constexpr std::size_t kDmaDescCount = 6;
 constexpr std::int32_t kMicMagnification = 128;
 constexpr std::int32_t kMicOverSampling = 1;
 constexpr std::int32_t kMicNoiseFilter = 2;
-constexpr std::int32_t kSpeakerGain = 2;
+// Q8 gains. Level seven keeps the original 2x speaker gain.
+constexpr std::int32_t kSpeakerGain[] = {0, 32, 56, 88, 144, 224, 340, 512, 640, 816, 1024};
 
 struct CodecReg {
     std::uint8_t reg;
@@ -262,11 +263,11 @@ void CardputerAdvAudioBackend::apply_mic_frontend(
 }
 
 void CardputerAdvAudioBackend::apply_speaker_output(std::int16_t* samples, std::size_t sample_count) const {
-    if (samples == nullptr || sample_count == 0 || kSpeakerGain == 1) {
+    if (samples == nullptr || sample_count == 0) {
         return;
     }
 
     for (std::size_t i = 0; i < sample_count; ++i) {
-        samples[i] = walkie::adpcm::clamp_predictor(static_cast<std::int32_t>(samples[i]) * kSpeakerGain);
+        samples[i] = walkie::adpcm::clamp_predictor(static_cast<std::int32_t>(samples[i]) * kSpeakerGain[volume] / 256);
     }
 }

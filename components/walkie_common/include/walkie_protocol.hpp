@@ -9,6 +9,16 @@
 
 namespace walkie::protocol {
 
+using Bssid = std::array<std::uint8_t, 6>;
+constexpr Bssid kDefaultBssid{0x02, 0x57, 0x54, 0x54, 0x4B, 0x31};
+
+// Nearby radios can decode frames from overlapping channels. Keep the original
+// BSSID on channel 6 and give every other channel a distinct on-air identifier.
+constexpr Bssid channel_bssid(Bssid base, std::uint8_t channel) {
+    if (channel != 6) base.back() ^= channel;
+    return base;
+}
+
 constexpr std::uint32_t kMagic = 0x314B5457u;
 constexpr std::uint8_t kVersion = 2;
 constexpr std::uint8_t kPacketTypeVoice = 1;

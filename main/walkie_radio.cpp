@@ -163,13 +163,23 @@ bool WalkieRadio::begin(const Config& config) {
     return true;
 }
 
+bool WalkieRadio::change_channel(std::uint8_t channel) {
+    if (channel == config_.channel) return true;
+    set_receive_enabled(false);
+    const auto result = esp_wifi_set_channel(channel, WIFI_SECOND_CHAN_NONE);
+    if (result == ESP_OK) config_.channel = channel;
+    set_receive_enabled(true);
+    ESP_LOGI(kTag, "channel %u", config_.channel);
+    return check_ok(result, "retune failed");
+}
+
 bool WalkieRadio::send_voice(const walkie::protocol::VoicePacket& packet) {
     s_tx_frame_ = {};
     s_tx_frame_.frame_control = kFrameControl;
     s_tx_frame_.duration = 0;
     std::memcpy(s_tx_frame_.addr1, config_.destination.data(), sizeof(s_tx_frame_.addr1));
     std::memcpy(s_tx_frame_.addr2, local_mac_.data(), sizeof(s_tx_frame_.addr2));
-    std::memcpy(s_tx_frame_.addr3, config_.bssid.data(), sizeof(s_tx_frame_.addr3));
+    std::memcpy(s_tx_frame_.addr3, config_.channel_bssid().data(), sizeof(s_tx_frame_.addr3));
     s_tx_frame_.sequence_control = 0;
     const auto wire = walkie::protocol::serialize_voice_packet(packet);
     std::memcpy(s_tx_frame_.payload, wire.data(), wire.size());
@@ -184,15 +194,7 @@ bool WalkieRadio::send_voice(const walkie::protocol::VoicePacket& packet) {
 }
 
 bool WalkieRadio::receive(RxPacket& packet, TickType_t timeout_ticks) {
-    QueueItem item{};
-    if (xQueueReceive(rx_queue_, &item, timeout_ticks) != pdTRUE) {
-        return false;
-    }
-
-    packet.packet = item.packet;
-    packet.rssi = item.rssi;
-    packet.timestamp_us = item.timestamp_us;
-    return true;
+    return xQueueReceive(rx_queue_, &packet, timeout_ticks) == pdTRUE;
 }
 
 std::size_t WalkieRadio::drain() {
@@ -224,7 +226,6 @@ void WalkieRadio::handle_promiscuous_packet(const wifi_promiscuous_pkt_t* packet
     }
 
     if (packet->rx_ctrl.sig_len < (kDot11HeaderSize + sizeof(walkie::protocol::VoicePacket) + kFcsSize)) {
-        ++stats_.rx_invalid;
         return;
     }
 
@@ -237,7 +238,7 @@ void WalkieRadio::handle_promiscuous_packet(const wifi_promiscuous_pkt_t* packet
     if (frame[0] != 0x08 || frame[1] != 0x00) {
         return;
     }
-    if (!mac_equal(frame + 16, config_.bssid.data())) {
+    if (!mac_equal(frame + 16, config_.channel_bssid().data())) {
         return;
     }
     if (mac_equal(frame + 10, local_mac_.data())) {
@@ -253,6 +254,7 @@ void WalkieRadio::handle_promiscuous_packet(const wifi_promiscuous_pkt_t* packet
         return;
     }
 
+    std::memcpy(item.sender.data(), frame + 10, item.sender.size());
     item.rssi = packet->rx_ctrl.rssi;
     item.timestamp_us = packet->rx_ctrl.timestamp;
     if (xQueueSend(rx_queue_, &item, 0) != pdTRUE) {

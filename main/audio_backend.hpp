@@ -13,6 +13,8 @@ public:
         std::array<std::int32_t, 2> prev_values{};
     };
 
+    std::uint8_t volume = 7;
+
     virtual ~WalkieAudioBackend() = default;
 
     virtual const char* name() const = 0;
